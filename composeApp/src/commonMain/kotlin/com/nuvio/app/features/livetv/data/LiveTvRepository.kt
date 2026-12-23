@@ -47,6 +47,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -665,7 +668,11 @@ internal object LiveTvRepository {
         val newlyAdded = ArrayList<String>()
 
         val playlistsT0 = LiveTvClock.nowMs()
-        for (pl in playlists) {
+        val publication = Mutex()
+        coroutineScope {
+            playlists.map { pl -> async {
+            var playlistChanged = false
+            var playlistError: String? = null
             val lineup = xtreamLineupFile(pl)
             if (lineup != null) {
                 val maxAge = settings.playlistRefreshHours.coerceAtLeast(1) * HOUR
@@ -676,13 +683,13 @@ internal object LiveTvRepository {
                             pl.lineupM3uUrl.orEmpty(), LiveTvDirs.PLAYLISTS, lineup,
                             XtreamClient.DEFAULT_UA, checkPlaylist = true
                         )
-                        changed = changed || updated
+                        playlistChanged = playlistChanged || updated
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
                         val message = "${pl.name}: Could not load the M3U lineup. Using the saved lineup if available."
                         REPORT.add(message)
-                        if (firstError == null) firstError = message
+                        playlistError = message
                     }
                 }
             }
@@ -690,12 +697,19 @@ internal object LiveTvRepository {
             val exists = LiveTvFiles.exists(LiveTvDirs.PLAYLISTS, file)
             val stale = !exists || now - LiveTvFiles.lastModified(LiveTvDirs.PLAYLISTS, file) > settings.playlistRefreshHours.coerceAtLeast(1) * HOUR
             if (!(forcePlaylists || stale || pl.id in forceIds)) {
-                if (pl.isM3u && pl.m3uLogin == null && !pl.vodInPlaylist && exists && linkLoginChecked.add(pl.id)) {
+                if (pl.isM3u && pl.m3uLogin == null && !pl.vodInPlaylist && exists && publication.withLock { linkLoginChecked.add(pl.id) }) {
                     // Playlists saved before movies, series and logins were read from their links:
                     // looked at once per start, so On Demand doesn't wait for the next playlist update.
                     runCatching { refreshM3uAccount(pl) }
                 }
-                continue
+                publication.withLock {
+                    if (firstError == null) firstError = playlistError
+                    if (playlistChanged) {
+                        changed = true
+                        buildChannels()
+                    }
+                }
+                return@async
             }
             if (routine && _channels.value.isNotEmpty()) VideoPlaying.awaitLiveTune()
             setStatus(loading = true, message = getString(Res.string.livetv_repository_updating_playlist, pl.name))
@@ -707,7 +721,6 @@ internal object LiveTvRepository {
                 else if (!pl.isM3u) throw StalkerException(StalkerError.UNSUPPORTED)
                 else downloadM3u(pl, file)
             }
-            if (pl.isM3u) runCatching { refreshM3uAccount(pl) }
             val err = result.exceptionOrNull()?.let {
                 if (it is kotlinx.coroutines.CancellationException) throw it
                 else if (pl.isStalker) StalkerGateway.safeUpdateError(it) else it.message ?: "Download failed"
@@ -715,21 +728,31 @@ internal object LiveTvRepository {
             prefs.updatePlaylists { list ->
                 list.map { if (it.id == pl.id) it.copy(lastUpdatedMs = if (err == null) now else it.lastUpdatedMs, lastError = err) else it }
             }
-            if (err != null && firstError == null) firstError = "${pl.name}: " + if (pl.isStalker) result.exceptionOrNull()?.let { StalkerGateway.safeUpdateErrorText(it) } ?: err else err
+            if (err != null && playlistError == null) playlistError = "${pl.name}: " + if (pl.isStalker) result.exceptionOrNull()?.let { StalkerGateway.safeUpdateErrorText(it) } ?: err else err
             REPORT.add(when {
                 err != null -> "Playlist \"${pl.name}\" failed: $err" + if (pl.isXtream) " (Xtream login: server ${if (pl.xtreamServer.isBlank()) "missing" else "set"}, user ${if (pl.xtreamUsername.isBlank()) "missing" else "set"})" else ""
                 result.getOrNull() == true || !exists -> "Playlist \"${pl.name}\": new content"
                 else -> "Playlist \"${pl.name}\": no changes"
             })
-            if (!exists && LiveTvFiles.exists(LiveTvDirs.PLAYLISTS, file)) newlyAdded += pl.name
-            if (result.getOrNull() == true || (!exists && LiveTvFiles.exists(LiveTvDirs.PLAYLISTS, file))) changed = true
+            publication.withLock {
+                if (firstError == null) firstError = playlistError
+                val added = !exists && LiveTvFiles.exists(LiveTvDirs.PLAYLISTS, file)
+                if (added) newlyAdded += pl.name
+                if (playlistChanged || result.getOrNull() == true || added) {
+                    changed = true
+                    if (routine && _channels.value.isNotEmpty()) VideoPlaying.awaitLiveTune()
+                    buildChannels(addingMessage(if (added) listOf(pl.name) else emptyList()))
+                }
+            }
+            if (pl.isM3u) runCatching { refreshM3uAccount(pl) }.exceptionOrNull()?.let {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+            }
+            } }.awaitAll()
         }
 
         if (changed || _channels.value.isEmpty()) {
             if (routine && _channels.value.isNotEmpty()) VideoPlaying.awaitLiveTune()
-            val adding = addingMessage(newlyAdded)
-            setStatus(loading = true, message = adding ?: getString(Res.string.livetv_repository_reading_channels))
-            buildChannels(adding)
+            buildChannels(addingMessage(newlyAdded))
         }
 
         REPORT.add("Guide update: playlist downloads/channel preparation took ${LiveTvClock.nowMs() - playlistsT0} ms")
